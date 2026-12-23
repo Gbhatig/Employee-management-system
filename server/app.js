@@ -441,6 +441,213 @@ function createApp(db) {
     }
   });
 
+  app.get('/api/employees/:id/details', (req, res) => {
+    try {
+      const empId = Number(req.params.id);
+      const empRow = db.prepare(`
+        SELECT e.*, d.name AS department_name, l.name AS location_name, l.state_code AS location_state,
+               s.code AS shift_code, s.name AS shift_name, s.start_time AS shift_start_time,
+               s.end_time AS shift_end_time, s.standard_hours AS shift_standard_hours,
+               s.crosses_midnight AS shift_crosses_midnight,
+               sal.monthly_gross, sal.basic_amount, sal.da_amount, sal.hra_amount, sal.conveyance_amount,
+               sal.special_allowance, sal.daily_rate, sal.hourly_rate, sal.pf_applicable, sal.esi_applicable,
+               sal.pt_applicable, sal.pt_amount, sal.tds_monthly, sal.lwf_monthly,
+               sal.advance_recovery_monthly, sal.loan_emi_monthly
+        FROM employees e
+        LEFT JOIN departments d ON d.id = e.dept_id
+        LEFT JOIN locations l ON l.id = e.location_id
+        LEFT JOIN shifts s ON s.id = e.shift_id
+        LEFT JOIN employee_salary_structures sal ON sal.id = (
+          SELECT id FROM employee_salary_structures
+          WHERE employee_id = e.id AND effective_to IS NULL
+          ORDER BY effective_from DESC LIMIT 1
+        )
+        WHERE e.id = ?
+      `).get(empId);
+
+      if (!empRow) return res.status(404).json({ error: 'Employee not found' });
+
+      const { bank_account_enc, ...employeeSafe } = empRow;
+      const employee = {
+        ...employeeSafe,
+        bank_account_masked: employeeSafe.bank_account_last4 ? `XXXXXXXX${employeeSafe.bank_account_last4}` : '—'
+      };
+
+      // Distinct months with attendance data for this employee (plus global fallback)
+      const monthRows = db.prepare(`
+        SELECT DISTINCT substr(attendance_date, 1, 7) AS ym
+        FROM attendance_daily_summaries
+        WHERE employee_id = ?
+        ORDER BY ym DESC
+      `).all(empId);
+
+      let year = req.query.year ? Number(req.query.year) : null;
+      let month = req.query.month ? Number(req.query.month) : null;
+
+      if (!year || !month) {
+        if (monthRows.length > 0) {
+          const [y, m] = monthRows[0].ym.split('-').map(Number);
+          year = y;
+          month = m;
+        } else {
+          const latestGlobal = db.prepare('SELECT MAX(attendance_date) AS d FROM attendance_daily_summaries').get();
+          if (latestGlobal && latestGlobal.d) {
+            const [y, m] = latestGlobal.d.split('-').map(Number);
+            year = y;
+            month = m;
+          } else {
+            const now = new Date();
+            year = now.getUTCFullYear();
+            month = now.getUTCMonth() + 1;
+          }
+        }
+      }
+
+      const { startDate, endDate } = getMonthBounds(year, month);
+
+      const attendanceRecords = db.prepare(`
+        SELECT a.*, s.code AS shift_code, s.name AS shift_name
+        FROM attendance_daily_summaries a
+        LEFT JOIN shifts s ON s.id = a.shift_id
+        WHERE a.employee_id = ? AND a.attendance_date >= ? AND a.attendance_date <= ?
+        ORDER BY a.attendance_date DESC
+      `).all(empId, startDate, endDate);
+
+      const statusBreakdown = {};
+      let present = 0;
+      let absent = 0;
+      let halfDay = 0;
+      let missedPunch = 0;
+      let leave = 0;
+      let weeklyOff = 0;
+      let holiday = 0;
+      let totalWorkedMins = 0;
+      let totalLateMins = 0;
+      let lateCount = 0;
+      let totalEarlyExitMins = 0;
+      let totalOvertimeMins = 0;
+      let manualOverrides = 0;
+
+      for (const r of attendanceRecords) {
+        const code = r.status_code || 'A';
+        statusBreakdown[code] = (statusBreakdown[code] || 0) + 1;
+
+        if (['P', 'OD', 'WFH'].includes(code)) present++;
+        else if (code === 'A') absent++;
+        else if (code === 'HD') halfDay++;
+        else if (code === 'MP') missedPunch++;
+        else if (['CL', 'SL', 'EL', 'CO', 'LWP'].includes(code)) leave++;
+        else if (code === 'WO') weeklyOff++;
+        else if (code === 'H') holiday++;
+
+        totalWorkedMins += Number(r.total_worked_mins || 0);
+        totalLateMins += Number(r.late_mins || 0);
+        if (Number(r.late_mins || 0) > 0) lateCount++;
+        totalEarlyExitMins += Number(r.early_exit_mins || 0);
+        totalOvertimeMins += Number(r.overtime_mins || 0);
+        if (r.is_manual_override) manualOverrides++;
+      }
+
+      const attendanceSummary = {
+        present,
+        absent,
+        halfDay,
+        missedPunch,
+        leave,
+        weeklyOff,
+        holiday,
+        totalTrackedDays: attendanceRecords.length,
+        totalWorkedHours: Number((totalWorkedMins / 60).toFixed(2)),
+        totalLateMins,
+        lateCount,
+        totalEarlyExitMins,
+        totalOvertimeHours: Number((totalOvertimeMins / 60).toFixed(2)),
+        manualOverrides,
+        statusBreakdown
+      };
+
+      const leaveBalances = getEmployeeLeaveBalances(db, empId);
+
+      const leaveRequests = db.prepare(`
+        SELECT lr.*, lt.code AS leave_code, lt.name AS leave_name
+        FROM leave_requests lr
+        JOIN leave_types lt ON lt.id = lr.leave_type_id
+        WHERE lr.employee_id = ?
+        ORDER BY lr.id DESC
+        LIMIT 30
+      `).all(empId);
+
+      const regularizations = db.prepare(`
+        SELECT *
+        FROM regularization_requests
+        WHERE employee_id = ?
+        ORDER BY id DESC
+        LIMIT 30
+      `).all(empId);
+
+      const company = db.prepare('SELECT quarterly_ot_cap_hours FROM companies LIMIT 1').get();
+      const quarterlyCapHours = company ? Number(company.quarterly_ot_cap_hours || 144) : 144;
+      const qStats = getQuarterlyApprovedOtHours(db, empId, year, month);
+      const overtimeRecords = db.prepare(`
+        SELECT *
+        FROM overtime_approvals
+        WHERE employee_id = ?
+        ORDER BY attendance_date DESC, id DESC
+        LIMIT 30
+      `).all(empId);
+
+      const salaries = db.prepare(`
+        SELECT * FROM employee_salary_structures
+        WHERE employee_id = ?
+        ORDER BY effective_from DESC, id DESC
+      `).all(empId);
+
+      const payslips = db.prepare(`
+        SELECT p.*, pr.period_year, pr.period_month, pr.status AS run_status, pr.divisor_policy
+        FROM payslips p
+        JOIN payroll_runs pr ON pr.id = p.payroll_run_id
+        WHERE p.employee_id = ?
+        ORDER BY pr.period_year DESC, pr.period_month DESC, p.id DESC
+        LIMIT 12
+      `).all(empId);
+
+      const recentPunches = db.prepare(`
+        SELECT *
+        FROM raw_punch_logs
+        WHERE employee_id = ?
+        ORDER BY punch_time_utc DESC, id DESC
+        LIMIT 25
+      `).all(empId);
+
+      res.json({
+        employee,
+        period: {
+          year,
+          month,
+          startDate,
+          endDate,
+          availableMonths: monthRows.map(r => r.ym)
+        },
+        attendanceSummary,
+        attendanceRecords,
+        leaveBalances,
+        leaveRequests,
+        regularizations,
+        overtime: {
+          records: overtimeRecords,
+          quarterlyApprovedHours: qStats.hours,
+          quarterlyCapHours,
+          quarterLabel: `Q${qStats.quarter} ${year}`
+        },
+        salaries,
+        payslips,
+        recentPunches
+      });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
   app.get('/api/employees/:id/salaries', (req, res) => {
     const rows = db.prepare(`
       SELECT * FROM employee_salary_structures

@@ -1,12 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { UserPlus, ShieldAlert, History, UserX, X } from 'lucide-react';
+import { UserPlus, ShieldAlert, History, UserX, X, Eye, Search } from 'lucide-react';
 import { apiFetch } from '../api';
 import { StatusBadge, fmtINR } from '../components/StatusBadge';
+import EmployeeDetailModal from '../components/EmployeeDetailModal';
 
 export default function EmployeesPage() {
   const [employees, setEmployees] = useState([]);
   const [meta, setMeta] = useState({ departments: [], locations: [], shifts: [] });
   const [showAdd, setShowAdd] = useState(false);
+  const [detailEmpId, setDetailEmpId] = useState(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
   const [salaryModalEmp, setSalaryModalEmp] = useState(null);
   const [salaryHistory, setSalaryHistory] = useState([]);
   const [msg, setMsg] = useState('');
@@ -131,6 +135,36 @@ export default function EmployeesPage() {
       {msg && <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm">{msg}</div>}
       {err && <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-sm">{err}</div>}
 
+      {/* Search & Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-3 rounded-xl border border-slate-200">
+        <div className="relative flex-1 min-w-[220px] max-w-md">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            placeholder="Search by name, emp code, PIN, or department..."
+            className="w-full pl-9 pr-3 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+            value={searchQuery}
+            onChange={e => setSearchQuery(e.target.value)}
+          />
+        </div>
+        <div className="flex items-center gap-2 text-xs">
+          <span className="text-slate-500">Status:</span>
+          {['ALL', 'ACTIVE', 'NOTICE_PERIOD', 'EXITED'].map(st => (
+            <button
+              key={st}
+              onClick={() => setStatusFilter(st)}
+              className={`px-2.5 py-1 rounded-md font-medium border transition ${
+                statusFilter === st
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {st === 'ALL' ? 'All' : st.replace('_', ' ')}
+            </button>
+          ))}
+        </div>
+      </div>
+
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
@@ -147,15 +181,34 @@ export default function EmployeesPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {employees.map(emp => {
+              {employees
+                .filter(emp => {
+                  if (statusFilter !== 'ALL' && emp.status !== statusFilter) return false;
+                  const q = searchQuery.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    (emp.full_name || '').toLowerCase().includes(q) ||
+                    (emp.emp_code || '').toLowerCase().includes(q) ||
+                    String(emp.device_user_id || '').toLowerCase().includes(q) ||
+                    (emp.department_name || '').toLowerCase().includes(q) ||
+                    (emp.designation || '').toLowerCase().includes(q)
+                  );
+                })
+                .map(emp => {
                 const basicDa = Number(emp.basic_amount || 0) + Number(emp.da_amount || 0);
                 const gross = Number(emp.monthly_gross || 0);
                 const rule50 = gross > 0 && basicDa < gross * 0.5;
                 return (
                   <tr key={emp.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
-                      <div className="font-semibold text-slate-900">{emp.full_name}</div>
-                      <div className="text-xs text-slate-500">{emp.emp_code} • {emp.designation}</div>
+                      <button
+                        type="button"
+                        onClick={() => setDetailEmpId(emp.id)}
+                        className="text-left group"
+                      >
+                        <div className="font-semibold text-slate-900 group-hover:text-indigo-600 transition">{emp.full_name}</div>
+                        <div className="text-xs text-slate-500">{emp.emp_code} • {emp.designation}</div>
+                      </button>
                     </td>
                     <td className="px-4 py-3 text-xs font-mono">
                       <div className="font-semibold text-indigo-700">PIN: {emp.device_user_id}</div>
@@ -183,6 +236,13 @@ export default function EmployeesPage() {
                     </td>
                     <td className="px-4 py-3"><StatusBadge value={emp.status} /></td>
                     <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
+                      <button
+                        onClick={() => setDetailEmpId(emp.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 rounded-md hover:bg-emerald-100"
+                        title="View employee attendance, leaves, overtime & payslips"
+                      >
+                        <Eye className="w-3.5 h-3.5" /> Details
+                      </button>
                       <button
                         onClick={() => openSalaryHistory(emp)}
                         className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 rounded-md hover:bg-indigo-100"
@@ -356,6 +416,15 @@ export default function EmployeesPage() {
             </form>
           </div>
         </div>
+      )}
+
+      {/* Employee 360° Detail Modal */}
+      {detailEmpId && (
+        <EmployeeDetailModal
+          employeeId={detailEmpId}
+          onClose={() => setDetailEmpId(null)}
+          onOpenSalaryModal={(emp) => openSalaryHistory(emp)}
+        />
       )}
     </div>
   );
